@@ -1,0 +1,139 @@
+name: CamCloudRecorder to MEGA (1.9GB Split)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stream_name:
+        description: "Stream ka exact ya partial naam"
+        required: true
+        type: string
+      site_url:
+        description: "CamCloudRecorder URL"
+        required: false
+        default: "https://camcloudrecorder.com"
+        type: string
+      mega_folder:
+        description: "MEGA cloud folder path"
+        required: false
+        default: "/CamRecordings"
+        type: string
+
+jobs:
+  download-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space for 18GB+ video
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af || true
+          df -h
+
+      - name: Install system tools (Xvfb, FFmpeg, MEGAcmd, yt-dlp)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb ffmpeg curl gnupg lsb-release aria2
+
+          # MEGAcmd install (matching keyring path ke saath)
+          UBUNTU_VER=$(lsb_release -rs)
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL "https://mega.nz/linux/repo/xUbuntu_${UBUNTU_VER}/Release.key" | sudo gpg --yes --dearmor -o /etc/apt/keyrings/meganz-archive-keyring.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/meganz-archive-keyring.gpg] https://mega.nz/linux/repo/xUbuntu_${UBUNTU_VER}/ ./" | sudo tee /etc/apt/sources.list.d/meganz.list
+          sudo apt-get update && sudo apt-get install -y megacmd
+
+          # MEGA install hone ke baad uski apt repo files hata dein taaki Playwright install-deps fail na ho
+          sudo rm -f /etc/apt/sources.list.d/*mega*
+
+          # Latest yt-dlp
+          sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+          sudo chmod a+rx /usr/local/bin/yt-dlp
+
+      - name: Setup Python & Playwright
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install playwright playwright-stealth==1.0.6
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Start virtual display & screen recording
+        run: |
+          Xvfb :99 -screen 0 1280x720x24 &
+          sleep 2
+          nohup ffmpeg -y -video_size 1280x720 -framerate 10 -f x11grab -i :99.0 \
+            -c:v libx264 -preset ultrafast -crf 30 -pix_fmt yuv420p \
+            debug_recording.mp4 > ffmpeg_rec.log 2>&1 &
+          echo $! > rec.pid
+          echo "Screen recording started with PID $(cat rec.pid)"
+
+      - name: Login, extract stream & download video
+        env:
+          DISPLAY: ":99"
+          CCR_EMAIL: ${{ secrets.CCR_EMAIL }}
+          CCR_PASSWORD: ${{ secrets.CCR_PASSWORD }}
+          STREAM_NAME: ${{ github.event.inputs.stream_name }}
+          SITE_URL: ${{ github.event.inputs.site_url }}
+        run: |
+          python3 scripts/run.py
+
+      - name: Ensure screen recording is finalized cleanly
+        if: always()
+        run: |
+          if [ -f rec.pid ]; then
+            REC_PID=$(cat rec.pid)
+            if kill -0 "$REC_PID" 2>/dev/null; then
+              kill -INT "$REC_PID" || true
+              sleep 3
+            fi
+          fi
+          ls -lh debug_recording.mp4 || true
+
+      - name: Upload screen recording artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screen-recording-${{ github.run_id }}
+          path: debug_recording.mp4
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Split video losslessly into 1.9 GB playable MP4 parts
+        run: |
+          VIDEO_FILE=$(ls -1 downloads/*.mp4 2>/dev/null | head -n 1)
+          if [ -z "$VIDEO_FILE" ]; then
+            echo "Koi downloaded video nahi mila!"
+            exit 1
+          fi
+          python3 scripts/split_mp4.py "$VIDEO_FILE" split_parts 1900
+          rm -f "$VIDEO_FILE"
+          ls -lh split_parts/
+
+      - name: Upload split parts to MEGA cloud
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+          MEGA_FOLDER: ${{ github.event.inputs.mega_folder }}
+          STREAM_NAME: ${{ github.event.inputs.stream_name }}
+        run: |
+          SAFE_NAME=$(echo "$STREAM_NAME" | tr -cd '[:alnum:]_-')
+          BASE_DIR="${MEGA_FOLDER%/}"
+          TARGET_DIR="${BASE_DIR}/${SAFE_NAME}_$(date +%Y%m%d-%H%M%S)"
+
+          mega-login "$MEGA_EMAIL" "$MEGA_PASSWORD"
+          mega-mkdir -p "$TARGET_DIR" || true
+
+          for part in split_parts/*.mp4; do
+            echo "Uploading $part to $TARGET_DIR/ ..."
+            mega-put "$part" "$TARGET_DIR/"
+          done
+
+          mega-logout
+          
