@@ -25,7 +25,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Free up disk space for 18GB+ video
         run: |
@@ -53,7 +53,7 @@ jobs:
           sudo chmod a+rx /usr/local/bin/yt-dlp
 
       - name: Setup Python & Playwright
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -98,7 +98,7 @@ jobs:
 
       - name: Upload screen recording artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: debug-screen-recording-${{ github.run_id }}
           path: debug_recording.mp4
@@ -112,6 +112,7 @@ jobs:
             echo "Koi downloaded video nahi mila!"
             exit 1
           fi
+          ls -lh "$VIDEO_FILE"
           python3 scripts/split_mp4.py "$VIDEO_FILE" split_parts 1900
           rm -f "$VIDEO_FILE"
           ls -lh split_parts/
