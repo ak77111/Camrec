@@ -63,26 +63,13 @@ def dismiss_popups(page):
             continue
 
 
-def wait_for_cloudflare(page, max_wait=45):
+def wait_for_page_ready(page, max_wait=30):
+    """Agar page par koi temporary security check/loading screen ho toh clear hone ka wait kare."""
     start = time.time()
     while time.time() - start < max_wait:
         title = page.title().lower()
-        body_text = ""
-        try:
-            body_text = page.locator("body").inner_text(timeout=2000).lower()
-        except Exception:
-            pass
-
-        if any(k in title or k in body_text for k in ["just a moment", "checking your browser", "verify you are human", "attention required"]):
-            print("Cloudflare check detect hua, wait kar rahe hain...")
-            try:
-                for frame in page.frames:
-                    if "challenges.cloudflare.com" in frame.url:
-                        cb = frame.locator("input[type='checkbox'], .ctp-checkbox-label")
-                        if cb.count() > 0:
-                            cb.first.click(timeout=2000)
-            except Exception:
-                pass
+        if any(k in title for k in ["just a moment", "checking your browser"]):
+            print("Page load/check chal raha hai, wait kar rahe hain...")
             time.sleep(3)
         else:
             return
@@ -172,7 +159,6 @@ def click_top_thumbnail(page, context):
     url_before = page.url
     pages_before = len(context.pages)
 
-    # Sabhi visible bade thumbnails (img, video poster, background-image card) dhoondhein jo header/logo se niche hon
     candidate = page.evaluate("""() => {
         const items = [];
         const nodes = document.querySelectorAll('img, video, [class*="thumb" i], [class*="poster" i], [class*="preview" i], [style*="background-image"]');
@@ -182,12 +168,10 @@ def click_top_thumbnail(page, context):
             const style = window.getComputedStyle(el);
             if (style.visibility === 'hidden' || style.display === 'none' || parseFloat(style.opacity) === 0) continue;
 
-            // Header/navbar ke chote icons aur logos ko skip karein
             if (rect.width < 120 || rect.height < 65) continue;
             if (rect.top < 75) continue;
             if (el.closest('header, nav')) continue;
 
-            // Square chote profile avatar (jaise 120x120 rounded-full) se bachne ke liye landscape ya bada card prefer karein
             const isRoundAvatar = style.borderRadius.includes('50%') || style.borderRadius.includes('9999');
             if (isRoundAvatar && rect.width < 220) continue;
 
@@ -202,7 +186,6 @@ def click_top_thumbnail(page, context):
             });
         }
 
-        // Sabse upar aur left wale thumbnail ko pehle rakhein
         items.sort((a, b) => (a.top - b.top) || (a.left - b.left));
         return items.length > 0 ? items[0] : null;
     }""")
@@ -212,7 +195,6 @@ def click_top_thumbnail(page, context):
             f"Top thumbnail mila ({candidate['tag']} {int(candidate['width'])}x{int(candidate['height'])} "
             f"at x={int(candidate['x'])}, y={int(candidate['y'])}), click kar rahe hain..."
         )
-        # Agar thumbnail screen ke niche hai toh scroll karein
         if candidate["y"] > 650:
             page.mouse.wheel(0, int(candidate["y"] - 300))
             time.sleep(1)
@@ -223,7 +205,6 @@ def click_top_thumbnail(page, context):
         page.mouse.click(candidate["x"], candidate["y"])
         time.sleep(4)
     else:
-        # Fallback: agar JS thumbnail na mile toh visible recording links try karein
         print("Visual thumbnail nahi mila, fallback recording links check kar rahe hain...")
         fallback_selectors = [
             "a[href*='video' i]:visible",
@@ -245,7 +226,6 @@ def click_top_thumbnail(page, context):
                 except Exception:
                     continue
 
-    # Check karein ki click karne se koi naya tab khula hai kya
     if len(context.pages) > pages_before:
         new_page = context.pages[-1]
         new_page.wait_for_load_state("domcontentloaded", timeout=15000)
@@ -276,7 +256,6 @@ def trigger_video_play(page, captured_urls):
         "video:visible",
     ]
 
-    # Main page aur saare iframes dono mein play button dhoondhein
     for frame in [page] + [f for f in page.frames if f != page.main_frame]:
         if captured_urls:
             return
@@ -298,7 +277,6 @@ def trigger_video_play(page, captured_urls):
             except Exception:
                 continue
 
-    # Agar abhi bhi play nahi hua toh video element ko JS se play aur center click karein
     if not captured_urls:
         try:
             vbox = page.evaluate("""() => {
@@ -315,6 +293,24 @@ def trigger_video_play(page, captured_urls):
                 time.sleep(4)
         except Exception:
             pass
+
+
+def select_best_media_url(urls):
+    """Preview/thumb clips chhod kar asli full recording stream URL chune."""
+    filtered = [u for u in urls if not any(bad in u.lower() for bad in ["preview", "thumb", "sprite", "poster"])]
+    candidates = filtered if filtered else urls
+
+    # Priority: master m3u8 > any m3u8 > direct mp4
+    for u in candidates:
+        if "master" in u.lower() and ".m3u8" in u.lower():
+            return u
+    for u in candidates:
+        if ".m3u8" in u.lower():
+            return u
+    for u in candidates:
+        if ".mp4" in u.lower():
+            return u
+    return candidates[0]
 
 
 def main():
@@ -345,13 +341,12 @@ def main():
             locale="en-US",
         )
 
-        # Network interceptor har tab aur iframe ke liye active rahega
         def handle_response(response):
             url = response.url
             ctype = response.headers.get("content-type", "").lower()
             if any(ext in url.lower() for ext in [".m3u8", ".mpd", ".mp4"]) or "mpegurl" in ctype or "video/" in ctype:
                 if "blob:" not in url and url not in captured_urls:
-                    print(f"Captured media URL: {url[:120]}")
+                    print(f"Captured media URL: {url}")
                     captured_urls.append(url)
 
         def attach_listeners(target_page):
@@ -366,17 +361,17 @@ def main():
         print(f"Opening {SITE_URL} ...")
         page.goto(SITE_URL, wait_until="domcontentloaded", timeout=60000)
         time.sleep(3)
-        wait_for_cloudflare(page)
+        wait_for_page_ready(page)
         dismiss_popups(page)
 
-        # 2. Login karein (unchanged)
+        # 2. Login karein
         login_trigger = page.locator("a:visible, button:visible").filter(
             has_text=re.compile(r"log\s*in|sign\s*in", re.IGNORECASE)
         )
         if page.locator("input[type='password']:visible").count() == 0 and login_trigger.count() > 0:
             login_trigger.first.click()
             time.sleep(3)
-            wait_for_cloudflare(page)
+            wait_for_page_ready(page)
             dismiss_popups(page)
 
         pass_input = page.locator("input[type='password']:visible").first
@@ -405,10 +400,10 @@ def main():
 
         print("Login submit kiya, dashboard load hone ka wait...")
         time.sleep(5)
-        wait_for_cloudflare(page)
+        wait_for_page_ready(page)
         dismiss_popups(page)
 
-        # 3. Model / Stream name par click karein (unchanged)
+        # 3. Model / Stream name par click karein
         print(f"Dashboard par '{STREAM_NAME}' dhoondh rahe hain...")
         found = find_and_click_stream(page, STREAM_NAME, max_scrolls=8)
 
@@ -420,7 +415,7 @@ def main():
         if not found:
             raise RuntimeError(f"Model/Stream '{STREAM_NAME}' kahin nahi mila.")
 
-        # 4. Model page khulne ke baad sabse upar wale thumbnail par click karke video player page par jayein
+        # 4. Model page par sabse upar wale thumbnail par click karein
         if not captured_urls:
             print("Model page khul gaya, ab sabse upar wale video thumbnail par click kar rahe hain...")
             page = click_top_thumbnail(page, context)
@@ -432,6 +427,8 @@ def main():
         # Stream URL capture hone ka wait (main page + iframes dono check karein)
         for _ in range(15):
             if captured_urls:
+                # 3 second extra wait taaki agar master playlist/main stream aaye toh woh bhi capture ho jaye
+                time.sleep(3)
                 break
             for frame in page.frames:
                 try:
@@ -441,9 +438,9 @@ def main():
                         const s = document.querySelector('video source');
                         return s ? s.src : null;
                     }""")
-                    if src:
+                    if src and src not in captured_urls:
+                        print(f"Video tag src mila: {src}")
                         captured_urls.append(src)
-                        break
                 except Exception:
                     continue
             time.sleep(1)
@@ -455,36 +452,50 @@ def main():
     if not captured_urls:
         raise RuntimeError("Koi direct video ya m3u8 stream URL capture nahi hua. Screen recording check karein.")
 
-    best_url = next((u for u in captured_urls if "master" in u.lower() and ".m3u8" in u.lower()), None)
-    if not best_url:
-        best_url = next((u for u in captured_urls if ".m3u8" in u.lower()), captured_urls[0])
-
+    print(f"Total captured URLs ({len(captured_urls)}): {captured_urls}")
+    best_url = select_best_media_url(captured_urls)
     print(f"Final selected stream URL: {best_url}")
+
+    # Download start hone se pehle screen recording band karein
     stop_screen_recording()
 
     safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", STREAM_NAME)
     output_template = str(DOWNLOAD_DIR / f"{safe_name}_%(id)s.%(ext)s")
 
+    # Single connection + strict fragment check + direct original source quality (no re-encoding)
     cmd = [
         "yt-dlp",
         "--cookies", str(COOKIES_FILE),
         "--user-agent", user_agent,
         "--referer", referer,
-        "-f", "bv*[height>=1080]+ba/b[height>=1080]/bv*+ba/b",
-        "-S", "res,fps,br",
-        "--merge-output-format", "mp4",
-        "--concurrent-fragments", "8",
-        "--retries", "10",
-        "--fragment-retries", "10",
+        "--add-header", f"Origin:{SITE_URL}",
+        "--remux-video", "mp4",
+        "--concurrent-fragments", "1",
+        "--abort-on-unavailable-fragment",
+        "--retries", "25",
+        "--fragment-retries", "25",
+        "--file-access-retries", "10",
+        "--retry-sleep", "http:exp=2:30",
+        "--retry-sleep", "fragment:exp=2:30",
+        "--newline",
+        "--progress-delta", "10",
         "-o", output_template,
         best_url,
     ]
 
-    print("yt-dlp download shuru ho raha hai...")
+    print("yt-dlp download shuru ho raha hai (1 connection, original source quality, no fragment skip)...")
     subprocess.run(cmd, check=True)
-    print("Download complete!")
+
+    # Downloaded file verify karein
+    mp4_files = list(DOWNLOAD_DIR.glob("*.mp4"))
+    if not mp4_files:
+        raise RuntimeError("Download ke baad downloads/ folder mein koi .mp4 file nahi mili!")
+
+    for f in mp4_files:
+        size_gb = f.stat().st_size / (1024 ** 3)
+        print(f"Download complete: {f.name} | Exact Size: {size_gb:.2f} GB")
 
 
 if __name__ == "__main__":
     main()
-  
+    
